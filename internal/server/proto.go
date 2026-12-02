@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 
 	"github.com/charmbracelet/crush/internal/backend"
@@ -124,9 +125,34 @@ func (c *controllerV1) handlePostWorkspaceCurrentSession(w http.ResponseWriter, 
 		jsonError(w, http.StatusBadRequest, "failed to decode request")
 		return
 	}
-	if err := c.backend.SetCurrentSession(id, clientID, req.SessionID); err != nil {
+	if err := c.backend.SetCurrentSession(r.Context(), id, clientID, req.SessionID); err != nil {
 		c.handleError(w, r, err)
 		return
+	}
+}
+
+// handleGetWorkspaceHostContext returns what the host application has in
+// view.
+func (c *controllerV1) handleGetWorkspaceHostContext(w http.ResponseWriter, r *http.Request) {
+	hc, err := c.backend.GetHostContext(r.PathValue("id"))
+	if err != nil {
+		c.handleError(w, r, err)
+		return
+	}
+	jsonEncode(w, hc)
+}
+
+// handlePostWorkspaceHostContext records what the host application has in
+// view.
+func (c *controllerV1) handlePostWorkspaceHostContext(w http.ResponseWriter, r *http.Request) {
+	var hc proto.HostContext
+	if err := json.NewDecoder(r.Body).Decode(&hc); err != nil && !errors.Is(err, io.EOF) {
+		c.server.logError(r, "Failed to decode request", "error", err)
+		jsonError(w, http.StatusBadRequest, "failed to decode request")
+		return
+	}
+	if err := c.backend.SetHostContext(r.PathValue("id"), hc); err != nil {
+		c.handleError(w, r, err)
 	}
 }
 
@@ -191,6 +217,11 @@ func (c *controllerV1) handleGetWorkspaceEvents(w http.ResponseWriter, r *http.R
 		c.handleError(w, r, err)
 		return
 	}
+	sessions, err := c.backend.SubscribeClientSessions(r.Context(), id)
+	if err != nil {
+		c.handleError(w, r, err)
+		return
+	}
 	if err := c.backend.AttachClient(id, clientID); err != nil {
 		c.handleError(w, r, err)
 		return
@@ -207,6 +238,9 @@ func (c *controllerV1) handleGetWorkspaceEvents(w http.ResponseWriter, r *http.R
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	c.replayHostTheme(w, r, flusher, id)
+	c.replayClientSessions(w, r, flusher, id)
+
 	for {
 		select {
 		case <-r.Context().Done():
@@ -216,20 +250,34 @@ func (c *controllerV1) handleGetWorkspaceEvents(w http.ResponseWriter, r *http.R
 			if !ok {
 				return
 			}
-			wrapped := wrapEvent(ev.Payload)
-			if wrapped == nil {
+			if !c.deliverToClient(r.Context(), id, clientID, ev.Payload) {
 				continue
 			}
-			data, err := json.Marshal(wrapped)
-			if err != nil {
-				c.server.logError(r, "Failed to marshal event", "error", err)
+			c.writeEvent(w, r, flusher, ev.Payload)
+		case sev, ok := <-sessions:
+			if !ok {
+				sessions = nil
 				continue
 			}
-
-			fmt.Fprintf(w, "data: %s\n\n", data)
-			flusher.Flush()
+			c.writeEvent(w, r, flusher, sev)
 		}
 	}
+}
+
+// writeEvent wraps a workspace event in its SSE envelope and writes it to
+// the stream. Events with no wire form are skipped.
+func (c *controllerV1) writeEvent(w http.ResponseWriter, r *http.Request, flusher *http.ResponseController, ev any) {
+	wrapped := wrapEvent(ev)
+	if wrapped == nil {
+		return
+	}
+	data, err := json.Marshal(wrapped)
+	if err != nil {
+		c.server.logError(r, "Failed to marshal event", "error", err)
+		return
+	}
+	fmt.Fprintf(w, "data: %s\n\n", data)
+	flusher.Flush()
 }
 
 // handleGetWorkspaceLSPs lists LSP clients for a workspace.
@@ -542,6 +590,25 @@ func (c *controllerV1) handlePostWorkspaceAgentUpdate(w http.ResponseWriter, r *
 	w.WriteHeader(http.StatusOK)
 }
 
+// handlePostWorkspaceAgentMain switches the workspace's active agent
+// (e.g. "coder" or "plan").
+func (c *controllerV1) handlePostWorkspaceAgentMain(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	var req proto.AgentSetMainRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		c.server.logError(r, "Failed to decode agent set-main request", "error", err)
+		jsonError(w, http.StatusBadRequest, "failed to decode request")
+		return
+	}
+
+	if err := c.backend.SetMainAgent(id, req.AgentID); err != nil {
+		c.handleError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
 // handleGetWorkspaceAgentSession returns a specific agent session.
 func (c *controllerV1) handleGetWorkspaceAgentSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -582,6 +649,20 @@ func (c *controllerV1) handlePostWorkspaceAgentSessionPromptClear(w http.Respons
 	id := r.PathValue("id")
 	sid := r.PathValue("sid")
 	if err := c.backend.ClearQueue(id, sid); err != nil {
+		c.handleError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// handlePostWorkspaceAgentSessionNote keeps a note for the session's next prompt.
+func (c *controllerV1) handlePostWorkspaceAgentSessionNote(w http.ResponseWriter, r *http.Request) {
+	var note proto.SessionNote
+	if err := json.NewDecoder(r.Body).Decode(&note); err != nil || note.Text == "" {
+		jsonError(w, http.StatusBadRequest, "failed to decode request")
+		return
+	}
+	if err := c.backend.AddNote(r.PathValue("id"), r.PathValue("sid"), note.Text); err != nil {
 		c.handleError(w, r, err)
 		return
 	}
@@ -742,6 +823,11 @@ func (c *controllerV1) handleError(w http.ResponseWriter, r *http.Request, err e
 		status = http.StatusNotFound
 	case errors.Is(err, backend.ErrAgentNotInitialized):
 		status = http.StatusBadRequest
+	case errors.Is(err, backend.ErrAgentBusy):
+		// Switching the main agent mid-run could strand the run's
+		// queued prompts on the previous agent; mirror the TUI's
+		// own busy guard for API callers.
+		status = http.StatusConflict
 	case errors.Is(err, backend.ErrPathRequired):
 		status = http.StatusBadRequest
 	case errors.Is(err, backend.ErrInvalidPermissionAction):
@@ -749,6 +835,10 @@ func (c *controllerV1) handleError(w http.ResponseWriter, r *http.Request, err e
 	case errors.Is(err, backend.ErrUnknownCommand):
 		status = http.StatusBadRequest
 	case errors.Is(err, backend.ErrInvalidClientID):
+		status = http.StatusBadRequest
+	case errors.Is(err, backend.ErrInvalidTheme):
+		// The message names every offending color (or the unknown base
+		// theme), so a host can fix its theme mapping from the response.
 		status = http.StatusBadRequest
 	case errors.Is(err, backend.ErrClientNotAttached):
 		// 409, not 404: the workspace exists, the caller just has no live

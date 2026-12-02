@@ -75,6 +75,11 @@ type busyStateMsg struct {
 	ready     bool
 	agentBusy bool
 	yolo      bool
+	// forSession is the session sessionBusy was probed for.
+	forSession string
+	// sessionBusy reports whether forSession itself has a run in flight,
+	// unlike agentBusy, which any session or shell command sets.
+	sessionBusy bool
 	// model is the coordinator's selected model, fetched by the same probe
 	// so the sidebar/landing model info renders from memoized state. Zero
 	// (and ignored) when ready is false.
@@ -93,10 +98,12 @@ type promptQueueMsg struct {
 	prompts []string
 }
 
-// agentRunSubmittedMsg reports that AgentRun accepted a prompt (it either
-// started a run or was enqueued behind one), so busy and queue state should
-// be re-fetched.
-type agentRunSubmittedMsg struct{}
+// agentRunSubmittedMsg reports whether AgentRun accepted a prompt. A
+// rejected prompt gets no RunComplete, so err must end its turn.
+type agentRunSubmittedMsg struct {
+	sessionID string
+	err       error
+}
 
 // agentModelChangedMsg reports that the coordinator's model was updated
 // (model selection, thinking toggle, reasoning effort), so the memoized
@@ -146,12 +153,16 @@ func (m *UI) dispatchBusyRefresh() tea.Cmd {
 	m.busyFetchInFlight = true
 	ws := m.com.Workspace
 	gen := m.busyFetchGen
+	sessionID := m.currentSessionID()
 	return func() tea.Msg {
-		st := busyStateMsg{gen: gen}
+		st := busyStateMsg{gen: gen, forSession: sessionID}
 		if ws.AgentIsReady() {
 			st.ready = true
 			st.agentBusy = ws.AgentIsBusy()
 			st.model = ws.AgentModel()
+			if sessionID != "" {
+				st.sessionBusy = ws.AgentIsSessionBusy(sessionID)
+			}
 		}
 		st.yolo = ws.PermissionSkipRequests()
 		return st
@@ -198,6 +209,14 @@ func (m *UI) applyBusyState(msg busyStateMsg) []tea.Cmd {
 
 	var cmds []tea.Cmd
 	busy := m.isAgentBusy()
+	if busy {
+		// A session reload that raced an unpopulated busy cache (the
+		// zero-value read at boot) froze the animation clock even though
+		// the agent is working. The authoritative probe re-enables it so
+		// freshly rendered spinners tick. When the probe reports idle the
+		// reload gate stands, keeping ghost spinners still.
+		m.chat.SetAnimationsAllowed(true)
+	}
 	if m.hasSession() && hasInProgressTodo(m.session.Todos) && busy && !m.todoIsSpinning {
 		m.todoIsSpinning = true
 		cmds = append(cmds, m.todoSpinner.Tick)
@@ -205,6 +224,8 @@ func (m *UI) applyBusyState(msg busyStateMsg) []tea.Cmd {
 	if m.todoIsSpinning && !busy {
 		m.todoIsSpinning = false
 	}
+	m.probedSession = msg.forSession
+	m.probedSessionBusy = msg.sessionBusy
 	if prevBusy != busy {
 		m.renderPills()
 	}
@@ -296,6 +317,11 @@ func (m *UI) staleWorkspaceRefreshCmds() []tea.Cmd {
 			cmds = append(cmds, cmd)
 		}
 	}
+	if time.Since(m.mcpCheckedAt) >= mcpStatesTTL {
+		if cmd := m.dispatchMCPRefresh(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
 	return cmds
 }
 
@@ -314,6 +340,9 @@ func (m *UI) toggleYoloMode() bool {
 	// re-dispatches the stale probe.
 	m.busyFetchGen++
 	m.setEditorPrompt(yolo)
+	// Any explicit toggle hands YOLO ownership back to the user; the
+	// Shift+Tab cycle re-claims it right after its own call.
+	m.cycleYolo = false
 	return yolo
 }
 
