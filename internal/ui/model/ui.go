@@ -58,6 +58,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/crush/internal/version"
+	"github.com/charmbracelet/crush/internal/workflow"
 	"github.com/charmbracelet/crush/internal/workspace"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/ultraviolet/layout"
@@ -715,21 +716,6 @@ func (m *UI) loadCustomCommands() tea.Cmd {
 		customCommands = append(customCommands, commands.FromSkillCatalog(skillEntries)...)
 		return userCommandsLoadedMsg{Commands: customCommands, Skills: skillEntries}
 	}
-}
-
-// applyChatScroll scrolls the chat by lines and, if the selection is then
-// outside the viewport, moves it to the nearest visible edge. The selection
-// is moved rather than scrolled to so a large coalesced delta is applied in
-// full instead of being rewound to the selected item.
-func (m *UI) applyChatScroll(lines int) {
-	m.chat.ScrollBy(lines)
-	if m.chat.SelectedItemInView() {
-		return
-	}
-	if lines > 0 && m.chat.AtBottom() {
-		m.chat.SelectLast()
-		return
-	}
 	m.chat.SelectNearestInView(lines < 0)
 }
 
@@ -866,9 +852,23 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sendMessageMsg:
 		cmds = append(cmds, m.sendMessage(msg.Content, msg.Attachments...))
 
+	case workflowSkillActivatedMsg:
+		m.activeSkillID = msg.entry.ID
+		m.activeSkillName = msg.entry.Name
+		m.updateLayoutAndSize()
+		if msg.sessionID != "" && (m.session == nil || m.session.ID != msg.sessionID) {
+			cmds = append(cmds, m.loadSession(msg.sessionID))
+		}
+		if !msg.restored {
+			cmds = append(cmds, util.ReportInfo("Active skill: "+msg.entry.Label))
+		}
+
 	case userCommandsLoadedMsg:
 		m.customCommands = msg.Commands
 		m.setCyclableSkills(msg.Skills)
+		if cmd := m.restoreWorkflowSkill(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 		dia := m.dialog.Dialog(dialog.CommandsID)
 		if dia == nil {
 			break
@@ -4401,8 +4401,51 @@ func (m *UI) sendMessageWithActiveSkill(content string, attachments ...message.A
 			MimeType: "text/markdown",
 			Content:  skillContent,
 		})
+
+		parsedSkill, err := skills.ParseContent(skillContent)
+		if err != nil {
+			return util.NewErrorMsg(fmt.Errorf("parse active skill context policy: %w", err))
+		}
+		workerName := parsedSkill.Name
+		if workerName == "" {
+			workerName = skillName
+		}
+		resolved, ok, err := workflow.ResolveActive(m.com.Workspace.WorkingDir(), workerName, parsedSkill.Context)
+		if err != nil {
+			return util.NewErrorMsg(err)
+		}
+		if ok {
+			baseAttachments = append(baseAttachments, message.Attachment{
+				FilePath: resolved.RelativePath,
+				FileName: "workflow-context.yaml",
+				MimeType: "text/yaml",
+				Content:  resolved.Content,
+			})
+		}
+
 		return sendMessageMsg{Content: content, Attachments: baseAttachments}
 	}
+}
+
+// createInteractiveSession creates a user-started session and, when a
+// workflow skill is active, rebinds that worker to the new session. Crush's
+// "New Session" action only clears UI state; the actual session is created on
+// the first prompt, so the workflow mapping must be updated here rather than
+// when the action is triggered.
+func (m *UI) createInteractiveSession(ctx context.Context, title string) (session.Session, error) {
+	sess, err := m.com.Workspace.CreateSession(ctx, title)
+	if err != nil {
+		return session.Session{}, err
+	}
+
+	worker := strings.TrimSpace(m.activeSkillName)
+	if worker == "" || strings.TrimSpace(sess.ID) == "" {
+		return sess, nil
+	}
+	if err := workflow.SetWorkerSession(m.com.Workspace.WorkingDir(), worker, sess.ID); err != nil {
+		return session.Session{}, fmt.Errorf("bind new session to workflow worker %q: %w", worker, err)
+	}
+	return sess, nil
 }
 
 // sendMessage sends a message with the given content and attachments.
@@ -4416,7 +4459,7 @@ func (m *UI) sendMessage(content string, attachments ...message.Attachment) tea.
 
 	var cmds []tea.Cmd
 	if !m.hasSession() {
-		newSession, err := m.com.Workspace.CreateSession(context.Background(), "New Session")
+		newSession, err := m.createInteractiveSession(context.Background(), "New Session")
 		if err != nil {
 			return util.ReportError(err)
 		}
@@ -4479,7 +4522,7 @@ func (m *UI) runShellCommand(command string) tea.Cmd {
 func (m *UI) runShellCommandInternal(command string, isFirstMessage bool) tea.Cmd {
 	var cmds []tea.Cmd
 	if !m.hasSession() {
-		newSession, err := m.com.Workspace.CreateSession(context.Background(), "New Session")
+		newSession, err := m.createInteractiveSession(context.Background(), "New Session")
 		if err != nil {
 			return util.ReportError(err)
 		}

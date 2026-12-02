@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -19,8 +20,15 @@ type skillStatusItem struct {
 	icon  string
 	name  string
 	title string
+	order *int
 	// description is reserved for future use (e.g. showing error details).
 	description string
+}
+
+type workflowSkillActivatedMsg struct {
+	entry     skills.CatalogEntry
+	sessionID string
+	restored  bool
 }
 
 var builtinSkillsCache struct {
@@ -137,6 +145,12 @@ func (m *UI) cycleActiveSkill(delta int) tea.Cmd {
 func (m *UI) skillStatusItems() []skillStatusItem {
 	t := m.com.Styles
 	var items []skillStatusItem
+
+	orderByName := make(map[string]*int, len(m.cyclableSkills))
+	for _, entry := range m.cyclableSkills {
+		orderByName[strings.ToLower(entry.Name)] = entry.WorkflowOrder
+	}
+
 	stateNames := make(map[string]struct{}, len(m.skillStates))
 
 	disabledSet := make(map[string]bool)
@@ -197,9 +211,7 @@ func (m *UI) skillStatusItems() []skillStatusItem {
 		})
 	}
 
-	slices.SortStableFunc(items, func(a, b skillStatusItem) int {
-		return strings.Compare(a.name, b.name)
-	})
+	slices.SortStableFunc(items, compareSkillStatusItems)
 
 	return items
 }
