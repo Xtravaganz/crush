@@ -7,7 +7,7 @@ import (
 
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"github.com/charmbracelet/crush/internal/agent/notify"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/csync"
@@ -65,7 +65,7 @@ func TestCurrentModelSupportsImages(t *testing.T) {
 		providers.Set("test-provider", config.ProviderConfig{
 			ID: "test-provider",
 			Models: []catwalk.Model{
-				{ID: "test-model", SupportsImages: true},
+				{ID: "test-model", Capabilities: catwalk.Capabilities{Vision: true}},
 			},
 		})
 
@@ -84,6 +84,145 @@ func TestCurrentModelSupportsImages(t *testing.T) {
 
 		ui := newTestUIWithConfig(t, cfg)
 		require.True(t, ui.currentModelSupportsImages())
+	})
+}
+
+func TestCurrentModelSupportsAudio(t *testing.T) {
+	t.Parallel()
+
+	t.Run("returns false when config is nil", func(t *testing.T) {
+		t.Parallel()
+
+		ui := newTestUIWithConfig(t, nil)
+		require.False(t, ui.currentModelSupportsAudio())
+	})
+
+	t.Run("returns false when coder agent is missing", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := &config.Config{
+			Providers: csync.NewMap[string, config.ProviderConfig](),
+			Agents:    map[string]config.Agent{},
+		}
+		ui := newTestUIWithConfig(t, cfg)
+		require.False(t, ui.currentModelSupportsAudio())
+	})
+
+	t.Run("returns false when model is not found", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := &config.Config{
+			Providers: csync.NewMap[string, config.ProviderConfig](),
+			Agents: map[string]config.Agent{
+				config.AgentCoder: {Model: config.SelectedModelTypeLarge},
+			},
+		}
+		ui := newTestUIWithConfig(t, cfg)
+		require.False(t, ui.currentModelSupportsAudio())
+	})
+
+	t.Run("returns true when current model supports audio", func(t *testing.T) {
+		t.Parallel()
+
+		providers := csync.NewMap[string, config.ProviderConfig]()
+		providers.Set("test-provider", config.ProviderConfig{
+			ID: "test-provider",
+			Models: []catwalk.Model{
+				{ID: "test-model", Capabilities: catwalk.Capabilities{Audio: true}},
+			},
+		})
+
+		cfg := &config.Config{
+			Models: map[config.SelectedModelType]config.SelectedModel{
+				config.SelectedModelTypeLarge: {
+					Provider: "test-provider",
+					Model:    "test-model",
+				},
+			},
+			Providers: providers,
+			Agents: map[string]config.Agent{
+				config.AgentCoder: {Model: config.SelectedModelTypeLarge},
+			},
+		}
+
+		ui := newTestUIWithConfig(t, cfg)
+		require.True(t, ui.currentModelSupportsAudio())
+	})
+
+	t.Run("returns false when audio capability is unset", func(t *testing.T) {
+		t.Parallel()
+
+		providers := csync.NewMap[string, config.ProviderConfig]()
+		providers.Set("test-provider", config.ProviderConfig{
+			ID: "test-provider",
+			Models: []catwalk.Model{
+				{ID: "test-model", Capabilities: catwalk.Capabilities{Vision: true}},
+			},
+		})
+
+		cfg := &config.Config{
+			Models: map[config.SelectedModelType]config.SelectedModel{
+				config.SelectedModelTypeLarge: {
+					Provider: "test-provider",
+					Model:    "test-model",
+				},
+			},
+			Providers: providers,
+			Agents: map[string]config.Agent{
+				config.AgentCoder: {Model: config.SelectedModelTypeLarge},
+			},
+		}
+
+		ui := newTestUIWithConfig(t, cfg)
+		require.False(t, ui.currentModelSupportsAudio())
+	})
+}
+
+func TestAttachmentsLimit(t *testing.T) {
+	t.Parallel()
+
+	newCfg := func(maxAttachments int) *config.Config {
+		providers := csync.NewMap[string, config.ProviderConfig]()
+		providers.Set("test-provider", config.ProviderConfig{
+			ID: "test-provider",
+			Models: []catwalk.Model{
+				{ID: "test-model", MaxAttachments: maxAttachments},
+			},
+		})
+		return &config.Config{
+			Models: map[config.SelectedModelType]config.SelectedModel{
+				config.SelectedModelTypeLarge: {
+					Provider: "test-provider",
+					Model:    "test-model",
+				},
+			},
+			Providers: providers,
+			Agents: map[string]config.Agent{
+				config.AgentCoder: {Model: config.SelectedModelTypeLarge},
+			},
+		}
+	}
+
+	t.Run("no limit when the model does not set max_attachments", func(t *testing.T) {
+		t.Parallel()
+
+		ui := newTestUIWithConfig(t, newCfg(0))
+		require.Zero(t, ui.currentModelMaxAttachments())
+		require.False(t, ui.attachmentsLimitReached())
+	})
+
+	t.Run("limit reached when pending attachments hit max_attachments", func(t *testing.T) {
+		t.Parallel()
+
+		ui := newTestUIWithConfig(t, newCfg(2))
+		ui.attachments = attachments.New(nil, attachments.Keymap{})
+		require.False(t, ui.attachmentsLimitReached())
+
+		ui.attachments.Update(message.Attachment{FileName: "a.png"})
+		require.False(t, ui.attachmentsLimitReached())
+
+		ui.attachments.Update(message.Attachment{FileName: "b.png"})
+		require.True(t, ui.attachmentsLimitReached())
 	})
 }
 
@@ -131,6 +270,7 @@ type testWorkspace struct {
 	runPrompts        []string
 	yolo              bool
 	runHidden         []bool
+	compactCalls      []bool
 }
 
 func (w *testWorkspace) Config() *config.Config {
@@ -173,6 +313,11 @@ func (w *testWorkspace) AgentReadyErr() error {
 func (w *testWorkspace) AgentRun(ctx context.Context, _ string, prompt string, _ ...message.Attachment) error {
 	w.runPrompts = append(w.runPrompts, prompt)
 	w.runHidden = append(w.runHidden, message.HiddenUserMessage(ctx))
+	return nil
+}
+
+func (w *testWorkspace) SetCompactMode(scope config.Scope, compact bool) error {
+	w.compactCalls = append(w.compactCalls, compact)
 	return nil
 }
 
@@ -257,6 +402,66 @@ func TestHandlePlanHandoff_MarkerOpensInline(t *testing.T) {
 		Text:      "Here is the plan.\n<!-- CRUSH_PLAN_READY -->",
 	})
 	require.True(t, isPlanHandoffInline(u))
+}
+
+func TestToggleSidebarKeyBinding(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	ws := &testWorkspace{cfg: &config.Config{
+		Providers: csync.NewMap[string, config.ProviderConfig](),
+	}}
+	com := &common.Common{Workspace: ws, Styles: &sty}
+	keyMap := DefaultKeyMap()
+	att := attachments.New(nil, attachments.Keymap{
+		DeleteMode: keyMap.Editor.AttachmentDeleteMode,
+		DeleteAll:  keyMap.Editor.DeleteAllAttachments,
+		Escape:     keyMap.Editor.Escape,
+	})
+	u := &UI{
+		com:         com,
+		keyMap:      keyMap,
+		state:       uiChat,
+		focus:       uiFocusSidebar,
+		session:     &session.Session{ID: "sess-1"},
+		chat:        NewChat(com, config.ScrollbarDefault),
+		textarea:    textarea.New(),
+		dialog:      dialog.NewOverlay(),
+		attachments: att,
+		width:       140,
+		height:      45,
+	}
+	u.status = NewStatus(com, u)
+
+	// Ctrl+b hides the sidebar and moves focus off it, persisting compact
+	// mode.
+	u.handleKeyPressMsg(tea.KeyPressMsg{Code: 'b', Mod: tea.ModCtrl})
+	require.True(t, u.forceCompactMode)
+	require.True(t, u.isCompact)
+	require.Equal(t, uiFocusEditor, u.focus)
+	require.Equal(t, []bool{true}, ws.compactCalls)
+
+	// Ctrl+b again shows the sidebar.
+	u.handleKeyPressMsg(tea.KeyPressMsg{Code: 'b', Mod: tea.ModCtrl})
+	require.False(t, u.forceCompactMode)
+	require.False(t, u.isCompact)
+	require.Equal(t, []bool{true, false}, ws.compactCalls)
+
+	// The binding is advertised in the help bar while the sidebar is
+	// available.
+	var shortHelp []string
+	for _, b := range u.ShortHelp() {
+		shortHelp = append(shortHelp, b.Help().Desc)
+	}
+	require.Contains(t, shortHelp, "toggle sidebar")
+
+	var fullHelp []string
+	for _, row := range u.FullHelp() {
+		for _, b := range row {
+			fullHelp = append(fullHelp, b.Help().Desc)
+		}
+	}
+	require.Contains(t, fullHelp, "toggle sidebar")
 }
 
 func TestHandlePlanHandoff_NoMarkerNoInline(t *testing.T) {
