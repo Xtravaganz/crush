@@ -58,6 +58,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/crush/internal/version"
+	"github.com/charmbracelet/crush/internal/workflow"
 	"github.com/charmbracelet/crush/internal/workspace"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/ultraviolet/layout"
@@ -997,9 +998,23 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sendMessageMsg:
 		cmds = append(cmds, m.sendMessage(msg.Content, msg.Attachments...))
 
+	case workflowSkillActivatedMsg:
+		m.activeSkillID = msg.entry.ID
+		m.activeSkillName = msg.entry.Name
+		m.updateLayoutAndSize()
+		if msg.sessionID != "" && (m.session == nil || m.session.ID != msg.sessionID) {
+			cmds = append(cmds, m.loadSession(msg.sessionID))
+		}
+		if !msg.restored {
+			cmds = append(cmds, util.ReportInfo("Active skill: "+msg.entry.Label))
+		}
+
 	case userCommandsLoadedMsg:
 		m.customCommands = msg.Commands
 		m.setCyclableSkills(msg.Skills)
+		if cmd := m.restoreWorkflowSkill(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 		dia := m.dialog.Dialog(dialog.CommandsID)
 		if dia == nil {
 			break
@@ -5260,38 +5275,30 @@ func (m *UI) sendMessageWithActiveSkill(content string, attachments ...message.A
 			MimeType: "text/markdown",
 			Content:  skillContent,
 		})
+
+		parsedSkill, err := skills.ParseContent(skillContent)
+		if err != nil {
+			return util.NewErrorMsg(fmt.Errorf("parse active skill context policy: %w", err))
+		}
+		workerName := parsedSkill.Name
+		if workerName == "" {
+			workerName = skillName
+		}
+		resolved, ok, err := workflow.ResolveActive(m.com.Workspace.WorkingDir(), workerName, parsedSkill.Context)
+		if err != nil {
+			return util.NewErrorMsg(err)
+		}
+		if ok {
+			baseAttachments = append(baseAttachments, message.Attachment{
+				FilePath: resolved.RelativePath,
+				FileName: "workflow-context.yaml",
+				MimeType: "text/yaml",
+				Content:  resolved.Content,
+			})
+		}
+
 		return sendMessageMsg{Content: content, Attachments: baseAttachments}
 	}
-}
-
-// sendMessage sends a message with the given content and attachments.
-func (m *UI) sendMessage(content string, attachments ...message.Attachment) tea.Cmd {
-	if err := m.com.Workspace.AgentReadyErr(); err != nil {
-		return util.ReportError(err)
-	}
-	base := common.ThemeNameFromConfig(m.com.Config())
-	m.dialog.OpenDialog(dialog.NewThemeNew(m.com, base))
-}
-
-// openThemeDialog opens the theme picker dialog.
-func (m *UI) openThemeDialog() {
-	if m.dialog.ContainsDialog(dialog.ThemeID) {
-		m.dialog.BringToFront(dialog.ThemeID)
-		return
-	}
-	themeDialog := dialog.NewTheme(m.com)
-	m.dialog.OpenDialog(themeDialog)
-}
-
-// openThemeEditorDialog opens the theme editor dialog for the given theme.
-// An empty themeName edits the currently active theme.
-func (m *UI) openThemeEditorDialog(themeName string) {
-	if m.dialog.ContainsDialog(dialog.ThemeEditorID) {
-		m.dialog.BringToFront(dialog.ThemeEditorID)
-		return
-	}
-	themeDialog := dialog.NewThemeEditor(m.com, themeName)
-	m.dialog.OpenDialog(themeDialog)
 }
 
 // ensureSession makes sure a session is active, creating one if none is. It
@@ -5302,7 +5309,7 @@ func (m *UI) ensureSession() (tea.Cmd, error) {
 	if m.hasSession() {
 		return nil, nil
 	}
-	newSession, err := m.com.Workspace.CreateSession(context.Background(), "New Session")
+	newSession, err := m.createInteractiveSession(context.Background(), "New Session")
 	if err != nil {
 		return nil, err
 	}
@@ -5316,6 +5323,27 @@ func (m *UI) ensureSession() (tea.Cmd, error) {
 	}
 	m.setState(uiChat, m.focus)
 	return cmd, nil
+}
+
+// createInteractiveSession creates a user-started session and, when a
+// workflow skill is active, rebinds that worker to the new session. Crush's
+// "New Session" action only clears UI state; the actual session is created on
+// the first prompt, so the workflow mapping must be updated here rather than
+// when the action is triggered.
+func (m *UI) createInteractiveSession(ctx context.Context, title string) (session.Session, error) {
+	sess, err := m.com.Workspace.CreateSession(ctx, title)
+	if err != nil {
+		return session.Session{}, err
+	}
+
+	worker := strings.TrimSpace(m.activeSkillName)
+	if worker == "" || strings.TrimSpace(sess.ID) == "" {
+		return sess, nil
+	}
+	if err := workflow.SetWorkerSession(m.com.Workspace.WorkingDir(), worker, sess.ID); err != nil {
+		return session.Session{}, fmt.Errorf("bind new session to workflow worker %q: %w", worker, err)
+	}
+	return sess, nil
 }
 
 // sendMessage sends a message with the given content and attachments.
@@ -5457,7 +5485,7 @@ func (m *UI) runShellCommand(command string) tea.Cmd {
 func (m *UI) runShellCommandInternal(command string, isFirstMessage bool) tea.Cmd {
 	var cmds []tea.Cmd
 	if !m.hasSession() {
-		newSession, err := m.com.Workspace.CreateSession(context.Background(), "New Session")
+		newSession, err := m.createInteractiveSession(context.Background(), "New Session")
 		if err != nil {
 			return util.ReportError(err)
 		}
@@ -6501,4 +6529,36 @@ func renderLogo(t *styles.Styles, compact, hyper bool, width int) string {
 		Width:        width,
 		Hyper:        hyper,
 	})
+}
+
+// openThemeNewDialog opens the new theme naming dialog. The new theme
+// inherits its palette from the currently active theme.
+func (m *UI) openThemeNewDialog() {
+	if m.dialog.ContainsDialog(dialog.ThemeNewID) {
+		m.dialog.BringToFront(dialog.ThemeNewID)
+		return
+	}
+	base := common.ThemeNameFromConfig(m.com.Config())
+	m.dialog.OpenDialog(dialog.NewThemeNew(m.com, base))
+}
+
+// openThemeDialog opens the theme picker dialog.
+func (m *UI) openThemeDialog() {
+	if m.dialog.ContainsDialog(dialog.ThemeID) {
+		m.dialog.BringToFront(dialog.ThemeID)
+		return
+	}
+	themeDialog := dialog.NewTheme(m.com)
+	m.dialog.OpenDialog(themeDialog)
+}
+
+// openThemeEditorDialog opens the theme editor dialog for the given theme.
+// An empty themeName edits the currently active theme.
+func (m *UI) openThemeEditorDialog(themeName string) {
+	if m.dialog.ContainsDialog(dialog.ThemeEditorID) {
+		m.dialog.BringToFront(dialog.ThemeEditorID)
+		return
+	}
+	themeDialog := dialog.NewThemeEditor(m.com, themeName)
+	m.dialog.OpenDialog(themeDialog)
 }
